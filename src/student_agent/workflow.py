@@ -14,6 +14,7 @@ async def solve_case(
     order_id = case["referenced_order_ids"][0] if case["referenced_order_ids"] else None
     message = str(case.get("customer_message", "")).lower()
     refs: list[str] = []
+    tool_refs: dict[str, list[str]] = {}
 
     def assign(agent: str, code: str) -> None:
         trace.emit(
@@ -25,6 +26,9 @@ async def solve_case(
         ref = evidence["evidence_ref"]
         if ref not in refs:
             refs.append(ref)
+        tool_refs.setdefault(tool, [])
+        if ref not in tool_refs[tool]:
+            tool_refs[tool].append(ref)
         trace.emit(
             case_id=cid, event_type="tool_result_consumed", actor=agent,
             tool_name=tool, evidence_refs=[ref],
@@ -41,6 +45,7 @@ async def solve_case(
         primary_issue: str,
         status: str,
         confidence: float,
+        evidence_refs: list[str] | None = None,
         order_ids: list[str] | None = None,
         item_ids: list[str] | None = None,
         seller_ids: list[str] | None = None,
@@ -76,7 +81,9 @@ async def solve_case(
                 ],
                 "responsible_parties": parties or [{"party_type": "unknown", "party_id": None}],
             },
-            "evidence_refs": list(dict.fromkeys(refs)),
+            "evidence_refs": list(
+                dict.fromkeys(evidence_refs if evidence_refs is not None else refs)
+            ),
             "data_conflicts": conflicts or [],
             "financial_resolution": {
                 "currency": "BRL",
@@ -400,15 +407,72 @@ async def solve_case(
             consumed("policy-agent", "get_policy", policy_evidence)
     handoff("policy-agent", "POLICY_APPLIED")
 
+    relevant_tools: dict[str, tuple[str, ...]] = {
+        "insufficient_evidence": ("get_order",),
+        "canceled_order_paid": ("get_order", "get_order_items", "get_payments", "get_policy"),
+        "unavailable_order_paid": ("get_order", "get_order_items", "get_payments", "get_policy"),
+        "late_delivery_seller": ("get_order", "get_order_items", "get_shipment", "get_policy"),
+        "late_delivery_logistics": ("get_order", "get_order_items", "get_shipment", "get_policy"),
+        "valid_split_payment": ("get_order_items", "get_payments", "get_policy"),
+        "payment_mismatch": ("get_order_items", "get_payments", "get_policy"),
+        "duplicate_charge": ("get_payments", "get_policy"),
+        "refund_pending": ("get_refunds", "get_policy"),
+        "refund_failed": ("get_refunds", "get_policy"),
+        "unsupported_claim": ("get_order", "get_shipment", "get_policy"),
+    }
+    selected_refs = [
+        ref
+        for tool in relevant_tools.get(primary_issue, ())
+        for ref in tool_refs.get(tool, [])
+    ]
+    selected_refs = list(dict.fromkeys(selected_refs))
+
+    if primary_issue in {
+        "duplicate_charge",
+        "refund_pending",
+        "refund_failed",
+        "insufficient_evidence",
+    }:
+        output_item_ids: list[str] = []
+        output_seller_ids: list[str] = []
+    elif primary_issue in {"valid_split_payment", "payment_mismatch"}:
+        output_item_ids = item_ids
+        output_seller_ids = seller_ids
+    else:
+        output_item_ids = item_ids
+        output_seller_ids = seller_ids
+
+    if primary_issue == "insufficient_evidence":
+        output_order_ids: list[str] = [] if order_id is None else [order_id]
+        output_payment_refs: list[str] = []
+        output_shipment_ids: list[str] = []
+    elif primary_issue in {"duplicate_charge", "valid_split_payment", "payment_mismatch"}:
+        output_order_ids = [order_id] if order_id else []
+        output_payment_refs = payment_refs
+        output_shipment_ids = [] if primary_issue != "valid_split_payment" else shipment_ids
+    elif primary_issue in {"refund_pending", "refund_failed"}:
+        output_order_ids = [order_id] if order_id else []
+        output_payment_refs = []
+        output_shipment_ids = []
+    elif primary_issue in {"unsupported_claim", "late_delivery_seller", "late_delivery_logistics"}:
+        output_order_ids = [order_id] if order_id else []
+        output_payment_refs = [] if primary_issue.startswith("late_delivery") else payment_refs
+        output_shipment_ids = shipment_ids
+    else:
+        output_order_ids = [order_id] if order_id else []
+        output_payment_refs = payment_refs
+        output_shipment_ids = []
+
     output = evidence_output(
         primary_issue=primary_issue,
         status=case_status,
         confidence=confidence,
-        order_ids=[order_id] if order_id else [],
-        item_ids=item_ids,
-        seller_ids=seller_ids,
-        payment_references=payment_refs,
-        shipment_ids=shipment_ids,
+        evidence_refs=selected_refs,
+        order_ids=output_order_ids,
+        item_ids=output_item_ids,
+        seller_ids=output_seller_ids,
+        payment_references=output_payment_refs,
+        shipment_ids=output_shipment_ids,
         causes=causes,
         parties=parties,
         conflicts=conflicts,
@@ -433,6 +497,7 @@ async def solve_case(
             primary_issue=primary_issue,
             status=case_status,
             confidence=0.2,
+            evidence_refs=selected_refs,
             order_ids=[order_id] if order_id else [],
             causes=["VERIFIER_DOWNGRADED_CONFLICT"],
             parties=[{"party_type": "unknown", "party_id": None}],
@@ -442,6 +507,6 @@ async def solve_case(
     trace.emit(
         case_id=cid, event_type="verification_completed", actor="verifier",
         decision_code="PASS" if verification_ok else "DOWNGRADE_INSUFFICIENT_EVIDENCE",
-        evidence_refs=refs,
+        evidence_refs=selected_refs,
     )
     return output
